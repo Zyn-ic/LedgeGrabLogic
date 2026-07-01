@@ -1,41 +1,101 @@
 --!strict
+--@author: yyumchi
+--@date: 2026-07-01
+--[[@description:
+	Robust ledge detection + wall-normal snapping for Roblox.
+	Core ideas:
+	1. Use a stable virtual detector based on HumanoidRootPart facing, not Head.LookVector.
+	2. Forward ray finds a mostly vertical wall face.
+	3. Downward probe finds the actual top surface of the ledge.
+	4. Snap position is computed from wall normal, not from "move toward hit point".
+	5. Optional angle limit allows 45-degree-ish grabs but rejects extreme side grabs.
+	6. Grab distance/tolerance remains configurable for branches/small ledges.
+]]
+-----------------------------
+-- SERVICES --
+-----------------------------
+
 local Debris = game:GetService("Debris")
 local Terrain = workspace.Terrain
 
+-----------------------------
+-- CONSTANTS --
+-----------------------------
+
 local Config = {
 	Raycast = {
-		Distance = 5,           -- Forward distance to check for walls
-		Interval = 1/60,        -- Frequency of checks (60Hz)
-		DebugEnabled = true,    -- Toggles visual rays for debugging
-		DebugColor = Color3.fromRGB(255, 170, 0), -- Orange for search
-		HitColor = Color3.fromRGB(0, 255, 100),   -- Green for valid hit
+		Distance = 5,
+		Interval = 1 / 60,
+		DebugEnabled = true,
+		DebugLifetime = 0.1,
+		DebugColor = Color3.fromRGB(255, 170, 0),
+		HitColor = Color3.fromRGB(0, 255, 100),
+		TopProbeColor = Color3.fromRGB(80, 170, 255),
+		RejectColor = Color3.fromRGB(255, 60, 60),
+	},
+
+	Detector = {
+		-- Stable detector origin relative to root. Tune per rig.
+		-- Y ~= chest/head ledge sensor height. Keeping this root-relative avoids head sway issues.
+		HeightFromRoot = 2.25,
+		ForwardOffset = 0.15,
+
+		-- Optional additional side offsets. Useful when grabbing at an angle or near shoulders.
+		-- 0 only = center detector. Add +/-0.45 to allow shoulder rays.
+		SideOffsets = { 0 },
+		-- Example:
+		-- SideOffsets = { 0, -0.45, 0.45 },
 	},
 
 	Ledge = {
-		MinLedgeSizeY = 1,      -- The wall must be at least this tall to be valid
-		GrabTolerance = 3.5,    -- Vertical window (studs) where a grab is valid
-		WallOffset = 0.5,       -- Distance to hang from the wall Z position
+		MinLedgeSizeY = 1,
+
+		-- Keep this configurable because you want branches/small ledges and larger grab windows.
+		-- This is not the old “blind” tolerance. It is used after finding a real wall + real top.
+		MaxHeadBelowLedge = 3.5,
+		MaxHeadAboveLedge = 0.35,
+
+		-- Reject top-face/slope wall hits. A valid starter wall should be mostly vertical.
+		MaxWallNormalY = 0.35,
+
+		-- Top surface should be mostly upward-facing.
+		MinTopNormalY = 0.72,
+
+		-- Allows grabbing when approaching a wall from an angle.
+		-- 45 means root forward may be up to 45 degrees away from directly facing the wall.
+		MaxApproachAngleDegrees = 45,
+
+		-- Distance away from wall after considering root size.
+		WallOffset = 0.35,
+
+		-- Visual/body alignment. Head center hangs this far below ledge top.
+		HeadBelowLedge = 0.35,
+
+		-- Top probe settings.
+		TopProbeUp = 3.0,
+		TopProbeDown = 6.0,
+		TopProbeInset = 0.35,
 	},
 
 	Climb = {
-		Duration = 0.45,        -- How long it takes to climb up fully
-		ForwardVelocity = 15,   -- Horizontal force when vaulting
-		UpwardVelocity = 35,    -- Vertical force when vaulting
+		Duration = 0.45,
+		ForwardVelocity = 15,
+		UpwardVelocity = 35,
 	},
 
 	Animations = {
-		Hold = "rbxassetid://117700055045377", -- Placeholder ID for hanging anim
-		Climb = "rbxassetid://125898473924521", -- Placeholder ID for vault anim
-	}
+		Hold = "rbxassetid://117700055045377",
+		Climb = "rbxassetid://125898473924521",
+	},
 }
 
 type MovementController = {
 	StateMachine: {
 		CurrentState: string,
-		Goto: (self: any, stateName: string) -> ()
+		Goto: (self: any, stateName: string) -> (),
 	},
 	StartJumpCooldown: (self: any) -> (),
-	ResetJumpRequest: (self: any, humanoid: Humanoid?) -> ()
+	ResetJumpRequest: (self: any, humanoid: Humanoid?) -> (),
 }
 
 type CharacterContext = {
@@ -46,126 +106,245 @@ type CharacterContext = {
 	animator: Animator,
 }
 
+type LedgeCandidate = {
+	wallResult: RaycastResult,
+	topResult: RaycastResult,
+	wallNormal: Vector3,
+	forward: Vector3,
+	ledgeTopY: number,
+	targetRootCFrame: CFrame,
+}
+
 local LedgeGrab = {}
+LedgeGrab.Config = Config
+
+-----------------------------
+-- VARIABLES --
+-----------------------------
+
 local currentContext: CharacterContext? = nil
 local ledgeParams = RaycastParams.new()
-
-local lastRaycastTime: number = 0
+local lastRaycastTime = 0
 local previousHeadY: number? = nil
 
-local function visualizeRay(origin: Vector3, direction: Vector3, hit: boolean)
-	if not Config.Raycast.DebugEnabled then return end
+-----------------------------
+-- PRIVATE FUNCTIONS --
+-----------------------------
+
+local function visualizeRay(origin: Vector3, direction: Vector3, color: Color3)
+	if not Config.Raycast.DebugEnabled then
+		return
+	end
 
 	local distance = direction.Magnitude
-	local rayPart = Instance.new("Part")
+	if distance <= 0.001 then
+		return
+	end
 
+	local rayPart = Instance.new("Part")
 	rayPart.Anchored = true
 	rayPart.CanCollide = false
+	rayPart.CanQuery = false
 	rayPart.CastShadow = false
 	rayPart.Material = Enum.Material.Neon
-	rayPart.Color = hit and Config.Raycast.HitColor or Config.Raycast.DebugColor
+	rayPart.Color = color
 	rayPart.Size = Vector3.new(0.05, 0.05, distance)
 
-	-- place the part at the midpoint, looking at the end point
 	local endPos = origin + direction
 	local midPoint = (origin + endPos) / 2
 	rayPart.CFrame = CFrame.lookAt(midPoint, endPos)
-
 	rayPart.Parent = Terrain
-	Debris:AddItem(rayPart, 0.1)
+	Debris:AddItem(rayPart, Config.Raycast.DebugLifetime)
 end
 
---[[
-	Determines if the player's vertical position and the ledge's position is valid for a grab.
-	Handles cases where the player might fall *past* the ledge upwards or downwards in a single frame due to high velocity.
-]]
-local function checkHeightValidity(currentHeadY: number, prevHeadY: number, ledgeTopY: number): boolean
-	local minValid = ledgeTopY - Config.Ledge.GrabTolerance
-	local maxValid = ledgeTopY + 1 -- Allow slightly above the ledge
+local function getFlatLook(root: BasePart): Vector3?
+	local look = root.CFrame.LookVector
+	local flatLook = Vector3.new(look.X, 0, look.Z)
+	if flatLook.Magnitude < 0.001 then
+		return nil
+	end
+	return flatLook.Unit
+end
 
-	-- the head currently inside the window?
-	if currentHeadY >= minValid and currentHeadY <= maxValid then
+local function getDetectorOrigins(root: BasePart): { Vector3 }
+	local forward = getFlatLook(root)
+	if not forward then
+		return {}
+	end
+
+	local right = root.CFrame.RightVector
+	local flatRight = Vector3.new(right.X, 0, right.Z)
+	if flatRight.Magnitude < 0.001 then
+		flatRight = Vector3.new(-forward.Z, 0, forward.X)
+	else
+		flatRight = flatRight.Unit
+	end
+
+	local origins = {}
+	for _, sideOffset in ipairs(Config.Detector.SideOffsets) do
+		local origin = root.Position
+			+ Vector3.new(0, Config.Detector.HeightFromRoot, 0)
+			+ forward * Config.Detector.ForwardOffset
+			+ flatRight * sideOffset
+		table.insert(origins, origin)
+	end
+
+	--[[
+	-- OPTIONAL REAL TEMP DETECTOR PART IDEA FOR DEBUGGING ONLY:
+	-- Your idea was to create a block/sphere locked to the character so head sway does not matter.
+	-- That idea is valid for visualization, but the real detector does not need to physically exist.
+	-- If you want to see it in Studio, uncomment this block and parent it somewhere safe.
+	local debugDetector = Instance.new("Part")
+	debugDetector.Name = "LedgeDetector_Debug"
+	debugDetector.Shape = Enum.PartType.Ball
+	debugDetector.Size = Vector3.new(0.35, 0.35, 0.35)
+	debugDetector.Anchored = true
+	debugDetector.CanCollide = false
+	debugDetector.CanQuery = false
+	debugDetector.Material = Enum.Material.Neon
+	debugDetector.Color = Color3.fromRGB(180, 80, 255)
+	debugDetector.CFrame = CFrame.lookAt(origins[1], origins[1] + forward)
+	debugDetector.Parent = Terrain
+	Debris:AddItem(debugDetector, Config.Raycast.DebugLifetime)
+	]]
+
+	return origins
+end
+
+local function isApproachAngleValid(forward: Vector3, wallNormal: Vector3): boolean
+	-- If directly facing the wall, forward ~= -wallNormal.
+	-- dot(forward, -wallNormal) = 1 means perfect approach.
+	local requiredDot = math.cos(math.rad(Config.Ledge.MaxApproachAngleDegrees))
+	local dot = forward:Dot(-wallNormal)
+	return dot >= requiredDot
+end
+
+local function isHeightValid(currentHeadY: number, prevHeadY: number, ledgeTopY: number): boolean
+	local minY = ledgeTopY - Config.Ledge.MaxHeadBelowLedge
+	local maxY = ledgeTopY + Config.Ledge.MaxHeadAboveLedge
+
+	if currentHeadY >= minY and currentHeadY <= maxY then
 		return true
 	end
 
-	-- did we pass through the window this frame?
-	local passedThroughDown = (prevHeadY > maxValid and currentHeadY < minValid)
-	local passedThroughUp = (prevHeadY < minValid and currentHeadY > maxValid) -- Rare, but possible
-
-	return passedThroughDown or passedThroughUp
+	-- High velocity safety: if the head crossed the valid window in one frame, still allow.
+	local crossedDown = prevHeadY > maxY and currentHeadY < minY
+	local crossedUp = prevHeadY < minY and currentHeadY > maxY
+	return crossedDown or crossedUp
 end
 
---[[
-	Aligns the character to the wall surface.
-	Calculates the correct position and rotation to make the character look like they are hanging.
-]]
-local function snapToLedge(char: Model, head: BasePart, result: RaycastResult, targetLedgeY: number)
-	local root = char:FindFirstChild("HumanoidRootPart") :: BasePart?
-	if not root then return end
+local function computeTargetRootCFrame(root: BasePart, head: BasePart, wallResult: RaycastResult, ledgeTopY: number): CFrame?
+	local wallNormal = Vector3.new(wallResult.Normal.X, 0, wallResult.Normal.Z)
+	if wallNormal.Magnitude < 0.001 then
+		return nil
+	end
+	wallNormal = wallNormal.Unit
 
-	local hitPos = result.Position
-	local currentHeadPos = head.CFrame.Position
+	local rootToHeadY = head.Position.Y - root.Position.Y
+	local targetRootY = ledgeTopY - Config.Ledge.HeadBelowLedge - rootToHeadY
 
-	-- Calculate how much we need to move vertically to align head with ledge top
-	local yDelta = targetLedgeY - currentHeadPos.Y
+	local hangDistance = (root.Size.Z / 2) + Config.Ledge.WallOffset
+	local wallPoint = wallResult.Position
+	local targetXZ = Vector3.new(wallPoint.X, 0, wallPoint.Z) + wallNormal * hangDistance
+	local targetRootPos = Vector3.new(targetXZ.X, targetRootY, targetXZ.Z)
 
-	-- Vector Math: Project the hit position onto the X/Z plane (ignore Y)
-	local horizontalHitPos = Vector3.new(hitPos.X, currentHeadPos.Y, hitPos.Z)
-	local horizontalDistance = (horizontalHitPos - currentHeadPos).Magnitude
+	-- Face into the wall. Since normal points out of wall, look toward -normal.
+	return CFrame.lookAt(targetRootPos, targetRootPos - wallNormal)
+end
 
-	local currentRootPos = root.CFrame.Position
-	local targetRootPos = currentRootPos
+-----------------------------
+-- PUBLIC FUNCTIONS --
+-----------------------------
 
-	-- If we are far from the wall, move closer
-	if horizontalDistance > 0.1 then
-		local direction = (horizontalHitPos - currentHeadPos).Unit
-
-		-- Subtract offset so we don't clip INSIDE the wall
-		local moveDistance = math.max(0, horizontalDistance - Config.Ledge.WallOffset)
-		local moveVector = Vector3.new(direction.X * moveDistance, 0, direction.Z * moveDistance)
-
-		targetRootPos = currentRootPos + moveVector
+local function findLedgeCandidate(context: CharacterContext): LedgeCandidate?
+	local root = context.root
+	local head = context.char:FindFirstChild("Head") :: BasePart?
+	if not root or not head then
+		return nil
 	end
 
-	-- Apply the vertical correction
-	targetRootPos = Vector3.new(targetRootPos.X, currentRootPos.Y + yDelta, targetRootPos.Z)
-
-	-- Calculate Rotation: if you were looking at the wall from an angle when the grab was triggered
-	local wallNormal = result.Normal
-
-	-- Edge case: If normal is vertical (standing on top), assume forward direction
-	if math.abs(wallNormal.Y) > 0.5 then
-		wallNormal = -root.CFrame.LookVector
-		wallNormal = Vector3.new(wallNormal.X, 0, wallNormal.Z).Unit
+	local forward = getFlatLook(root)
+	if not forward then
+		return nil
 	end
 
-	-- Construct final CFrame to lookat the wall
-	root.CFrame = CFrame.lookAt(targetRootPos, targetRootPos - wallNormal)
+	local origins = getDetectorOrigins(root)
+	for _, origin in ipairs(origins) do
+		local wallDirection = forward * Config.Raycast.Distance
+		local wallResult = workspace:Raycast(origin, wallDirection, ledgeParams)
+		visualizeRay(origin, wallDirection, wallResult and Config.Raycast.HitColor or Config.Raycast.DebugColor)
 
-	-- Zero out physics so we don't slide off
+		if wallResult and wallResult.Instance and wallResult.Instance:IsA("BasePart") then
+			local part = wallResult.Instance :: BasePart
+
+			if part.Size.Y >= Config.Ledge.MinLedgeSizeY then
+				-- Must begin from a mostly vertical face, not a top face.
+				if math.abs(wallResult.Normal.Y) <= Config.Ledge.MaxWallNormalY then
+					local wallNormal = Vector3.new(wallResult.Normal.X, 0, wallResult.Normal.Z).Unit
+
+					-- Allows 45-degree approach, rejects extreme side/back approaches.
+					if isApproachAngleValid(forward, wallNormal) then
+						-- Top probe: move slightly into the object from the wall surface, then cast downward.
+						-- wallNormal points out; -wallNormal moves inward/across the lip.
+						local topProbeOrigin = wallResult.Position
+							- wallNormal * Config.Ledge.TopProbeInset
+							+ Vector3.new(0, Config.Ledge.TopProbeUp, 0)
+
+						local topProbeDirection = Vector3.new(0, -Config.Ledge.TopProbeDown, 0)
+						local topResult = workspace:Raycast(topProbeOrigin, topProbeDirection, ledgeParams)
+						visualizeRay(topProbeOrigin, topProbeDirection, topResult and Config.Raycast.TopProbeColor or Config.Raycast.RejectColor)
+
+						if topResult and topResult.Instance and topResult.Normal.Y >= Config.Ledge.MinTopNormalY then
+							local ledgeTopY = topResult.Position.Y
+							local currentHeadY = head.Position.Y
+							local prevHeadY = previousHeadY or currentHeadY
+
+							if isHeightValid(currentHeadY, prevHeadY, ledgeTopY) then
+								local targetCFrame = computeTargetRootCFrame(root, head, wallResult, ledgeTopY)
+								if targetCFrame then
+									return {
+										wallResult = wallResult,
+										topResult = topResult,
+										wallNormal = wallNormal,
+										forward = forward,
+										ledgeTopY = ledgeTopY,
+										targetRootCFrame = targetCFrame,
+									}
+								end
+							end
+						end
+					end
+				end
+			end
+		end
+	end
+
+	return nil
+end
+
+local function snapToCandidate(context: CharacterContext, candidate: LedgeCandidate)
+	local root = context.root
+	root.CFrame = candidate.targetRootCFrame
 	root.AssemblyLinearVelocity = Vector3.zero
+	root.AssemblyAngularVelocity = Vector3.zero
 end
 
---[[
-	Main update loop calls LedgeGrab.Update every frame while falling by the controller.
-	Performs raycasts to detect ledges.
-]]
 function LedgeGrab.Update(deltaTime: number, context: CharacterContext)
-	if not context then return end
+	if not context then
+		return
+	end
 
 	if not currentContext then
 		currentContext = context
-		ledgeParams.FilterDescendantsInstances = {context.char}
+		ledgeParams.FilterDescendantsInstances = { context.char }
 		ledgeParams.FilterType = Enum.RaycastFilterType.Exclude
 	end
 
-	-- State Guard: If we are already doing something else (like sliding), don't grab
 	if context.controller.StateMachine.CurrentState == "Slide" then
 		LedgeGrab.Reset()
 		return
 	end
 
-	-- Throttling: Optimization to prevent raycasting 200+ times a second on high FPS
 	lastRaycastTime += deltaTime
 	if lastRaycastTime < Config.Raycast.Interval then
 		return
@@ -173,51 +352,20 @@ function LedgeGrab.Update(deltaTime: number, context: CharacterContext)
 	lastRaycastTime = 0
 
 	local head = context.char:FindFirstChild("Head") :: BasePart?
-	if not head then return end
-
-	local origin = head.CFrame.Position
-	local direction = head.CFrame.LookVector * Config.Raycast.Distance
-
-	local result = workspace:Raycast(origin, direction, ledgeParams)
-	local currentHeadY = head.Position.Y
-
-	visualizeRay(origin, direction, result ~= nil)
-
-	-- Process Result
-	if result and result.Instance then
-		local part = result.Instance
-
-		-- Ensure the part is suitable for climbing
-		-- In a real game, you might check for a specific CollectionService tag here
-		if part:IsA("BasePart") and part.Size.Y >= Config.Ledge.MinLedgeSizeY then
-
-			local partTopY = part.Position.Y + (part.Size.Y / 2)
-
-			-- Validate Height
-			local isValid = checkHeightValidity(
-				currentHeadY,
-				previousHeadY or currentHeadY,
-				partTopY
-			)
-
-			if isValid then
-				visualizeRay(origin, (result.Position - origin), true) -- Debug hit
-
-				-- you could move this into the started but i rather have it here
-				snapToLedge(context.char, head, result, partTopY)
-
-				-- Reset local state before transition
-				LedgeGrab.Reset()
-				context.controller.StateMachine:Goto("LedgeGrab")
-				return
-			end
-		end
+	if not head then
+		return
 	end
 
-	-- Track head Y for next frame's velocity check
-	previousHeadY = currentHeadY
-end
+	local candidate = findLedgeCandidate(context)
+	if candidate then
+		snapToCandidate(context, candidate)
+		LedgeGrab.Reset()
+		context.controller.StateMachine:Goto("LedgeGrab")
+		return
+	end
 
+	previousHeadY = head.Position.Y
+end
 
 function LedgeGrab.Reset()
 	currentContext = nil
@@ -225,30 +373,24 @@ function LedgeGrab.Reset()
 	previousHeadY = nil
 end
 
---[[
-	Performs the Vault/Climb action.
-	Uses physics constraints (LinearVelocity) for robust movement.
-]]
 function LedgeGrab.ClimbUp(context: CharacterContext)
 	local controller = context.controller
 	local char = context.char
-	local root = char:FindFirstChild("HumanoidRootPart") :: BasePart
-	local humanoid = char:FindFirstChild("Humanoid") :: Humanoid
-	local animator = humanoid and humanoid:FindFirstChild("Animator") :: Animator
+	local root = char:FindFirstChild("HumanoidRootPart") :: BasePart?
+	local humanoid = char:FindFirstChild("Humanoid") :: Humanoid?
+	local animator = humanoid and humanoid:FindFirstChild("Animator") :: Animator?
 
-	if not root then return end
+	if not root then
+		return
+	end
 
-	-- Reset Jump so we don't double-jump immediately
 	if controller then
 		controller:StartJumpCooldown()
 	end
 
-	-- Enable physics
 	root.Anchored = false
 
-	-- This can be done with ApplyImpulse as well but I need linearVelocity
-  --for continuous force in that short duration for smoothening with animations
-  local climbAttachment = Instance.new("Attachment")
+	local climbAttachment = Instance.new("Attachment")
 	climbAttachment.Name = "ClimbAttachment"
 	climbAttachment.Parent = root
 
@@ -256,20 +398,13 @@ function LedgeGrab.ClimbUp(context: CharacterContext)
 	linearVel.Attachment0 = climbAttachment
 	linearVel.RelativeTo = Enum.ActuatorRelativeTo.World
 	linearVel.VelocityConstraintMode = Enum.VelocityConstraintMode.Vector
-
-	-- Calculate Vault Vector: Forward + Up
-	local vaultDir = root.CFrame.LookVector * Config.Climb.ForwardVelocity
-	local upDir = Vector3.new(0, Config.Climb.UpwardVelocity, 0)
-
-	linearVel.VectorVelocity = vaultDir + upDir
+	linearVel.VectorVelocity = root.CFrame.LookVector * Config.Climb.ForwardVelocity + Vector3.new(0, Config.Climb.UpwardVelocity, 0)
 	linearVel.MaxForce = 100000
 	linearVel.Parent = root
 
-	-- Garbage Collection: Clean up physics objects automatically
 	Debris:AddItem(linearVel, 0.25)
 	Debris:AddItem(climbAttachment, 0.25)
 
-	-- Animation Handling
 	if animator then
 		for _, track in ipairs(animator:GetPlayingAnimationTracks()) do
 			if track.Animation.AnimationId == Config.Animations.Hold then
@@ -281,46 +416,42 @@ function LedgeGrab.ClimbUp(context: CharacterContext)
 		climbAnim.AnimationId = Config.Animations.Climb
 		local climbTrack = animator:LoadAnimation(climbAnim)
 		climbTrack:Play()
-		climbTrack:AdjustSpeed(climbTrack.Length / Config.Climb.Duration)
+		if climbTrack.Length > 0 then
+			climbTrack:AdjustSpeed(climbTrack.Length / Config.Climb.Duration)
+		end
 	end
 
-	-- Finish the action
-	-- Understand ledgegrab can go on infinitely so that's why you have this
-	-- function you can all from outside to transition and clean up (usually when you jump while in ledge grab)
 	task.delay(Config.Climb.Duration, function()
 		if controller.StateMachine.CurrentState == "LedgeGrab" then
-			controller.StateMachine:Goto("OtherState") -- Return to normal movement
+			controller.StateMachine:Goto("OtherState")
 		end
 	end)
 end
 
---[[
-    CallBack for the statemachine to define the functions for the ledgeGrab state
-]]
 function LedgeGrab.GetCallbacks(context: CharacterContext)
 	local char = context.char
-	local root = char:FindFirstChild("HumanoidRootPart") :: BasePart
-	local humanoid = char:FindFirstChild("Humanoid") :: Humanoid
-	local animator = humanoid:FindFirstChild("Animator") :: Animator
+	local root = char:FindFirstChild("HumanoidRootPart") :: BasePart?
+	local humanoid = char:FindFirstChild("Humanoid") :: Humanoid?
+	local animator = humanoid and humanoid:FindFirstChild("Animator") :: Animator?
 
 	return {
-		Enter = function(from: string): boolean
-			-- We can always enter this state if the Update loop triggered it
+		Enter = function(_from: string): boolean
 			return true
 		end,
 
 		Started = function()
 			if not root then
-				root = char.PrimaryPart :: BasePart
-				if not root then return end
+				root = char.PrimaryPart :: BasePart?
+				if not root then
+					return
+				end
 			end
 
-			-- This just resets the jump delay so you dont have to wait while in ledge grab to transition out
 			if context.controller then
 				context.controller:ResetJumpRequest(humanoid)
 			end
 
-			root.Anchored = true
+			if root then root.Anchored = true end
 
 			if animator then
 				local holdAnim = Instance.new("Animation")
@@ -331,7 +462,6 @@ function LedgeGrab.GetCallbacks(context: CharacterContext)
 		end,
 
 		Completed = function()
-			-- Cleanup when leaving state
 			if root then
 				root.Anchored = false
 			end
@@ -339,5 +469,9 @@ function LedgeGrab.GetCallbacks(context: CharacterContext)
 		end,
 	}
 end
+
+-----------------------------
+-- MAIN --
+-----------------------------
 
 return LedgeGrab
